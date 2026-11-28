@@ -104,6 +104,19 @@ fn same_type(a: &Resolve, left: Type, b: &Resolve, right: Type, depth: usize) ->
     })
 }
 
+fn host_imports(resolve: &Resolve, world: WorldId) -> impl Iterator<Item = &WorldItem> {
+    resolve.worlds[world].imports.values().filter(move |item| {
+        let WorldItem::Type { id, .. } = item else {
+            return true;
+        };
+        let ty = &resolve.types[*id];
+        // The WIT parser stores world-level value declarations in imports.
+        // Local enums and flags require no host-provided values or resources.
+        !matches!(ty.owner, TypeOwner::World(owner) if owner == world)
+            || !matches!(ty.kind, TypeDefKind::Enum(_) | TypeDefKind::Flags(_))
+    })
+}
+
 /// Guest compilation can remove unused imported functions and aliases. Compare
 /// each retained declaration structurally while preserving resource identities.
 pub fn imports_compatible(
@@ -112,7 +125,7 @@ pub fn imports_compatible(
     expected: &Resolve,
     expected_world: WorldId,
 ) -> Result<()> {
-    for item in actual.worlds[world].imports.values() {
+    for item in host_imports(actual, world) {
         let WorldItem::Interface { id, .. } = item else {
             bail!("unsupported-library-host-import")
         };
@@ -273,7 +286,7 @@ pub fn enabled(resolve: &Resolve, world: WorldId) -> Result<bool> {
     if pure_browser_host(resolve, world)? {
         return Ok(true);
     }
-    if resolve.worlds[world].imports.is_empty() {
+    if host_imports(resolve, world).next().is_none() {
         return Ok(false);
     }
     let reactor = reactor_host(resolve, world)?;
@@ -337,7 +350,7 @@ pub fn enabled(resolve: &Resolve, world: WorldId) -> Result<bool> {
         return Ok(true);
     }
     let mut source = String::from("package wisp:host-contract;\nworld host {\n");
-    for item in resolve.worlds[world].imports.values() {
+    for item in host_imports(resolve, world) {
         let WorldItem::Interface { id, .. } = item else {
             bail!("unsupported-library-host-import: expected a standard WASI interface")
         };
@@ -384,7 +397,7 @@ pub fn reactor_host(resolve: &Resolve, world: WorldId) -> Result<bool> {
     }
     let mut imports = Vec::new();
     let mut version = None;
-    for item in resolve.worlds[world].imports.values() {
+    for item in host_imports(resolve, world) {
         let WorldItem::Interface { id, .. } = item else {
             return Ok(false);
         };
@@ -691,6 +704,49 @@ pub fn node_files() -> BTreeMap<String, Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reactor_admits_world_owned_enum_and_flags() {
+        let (resolve, world) = resolve_contract(
+            &WIT,
+            "package test:qr; world root {
+                import wasi:cli/environment@0.2.12;
+                enum ecc { low, medium, quartile, high }
+                flags options { invert, compact }
+                export render: func(level: ecc, opts: options) -> string;
+            }",
+            "root",
+        )
+        .unwrap();
+        assert!(reactor_host(&resolve, world).unwrap());
+        assert!(enabled(&resolve, world).unwrap());
+        assert!(!pure_browser_host(&resolve, world).unwrap());
+    }
+
+    #[test]
+    fn world_owned_enum_neither_requires_a_host_nor_masks_host_functions() {
+        for host_function in ["", "import host-read: func() -> string;"] {
+            let (resolve, world) = resolve_contract(
+                &WIT,
+                &format!(
+                    "package test:qr; world root {{
+                        {host_function}
+                        enum ecc {{ low, high }}
+                        export render: func(level: ecc) -> string;
+                    }}"
+                ),
+                "root",
+            )
+            .unwrap();
+            assert!(!reactor_host(&resolve, world).unwrap());
+            if host_function.is_empty() {
+                assert!(!enabled(&resolve, world).unwrap());
+            } else {
+                assert!(enabled(&resolve, world).is_err());
+            }
+        }
+    }
+
     #[test]
     fn reactor_admits_previous_pinned_cpython_contract() {
         let (resolve, world) = resolve_contract(
